@@ -136,10 +136,15 @@ def _set_model(rid, params, key, value, session):
         failed_agent_init = (
             failed_agent_init and session.get("agent") is None and session.get("agent_error") is not None
             and session.get("agent_ready") is failed_ready and failed_ready.is_set())
-        if session.get("agent") is None and not explicit_provider.strip() and not failed_agent_init:
-            _start_agent_build(sid, session)
-            if init_err := _cfgset_await_agent(session, rid):
-                return init_err
+        if session.get("agent") is None and not failed_agent_init:
+            # An explicit pick can stay lazy, but cannot race a build already
+            # using the old route: that thread would attach the default agent
+            # after we reported a successful cloud switch.
+            if not explicit_provider.strip():
+                _start_agent_build(sid, session)
+            if not explicit_provider.strip() or session.get("agent_build_started"):
+                if init_err := _cfgset_await_agent(session, rid):
+                    return init_err
         with _session_profile_runtime_scope(session):
             result = _apply_model_switch(sid, session, value, confirm_expensive_model=confirmed,
                                          parsed_flags=parsed_flags)
