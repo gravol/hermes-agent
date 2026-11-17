@@ -7,12 +7,14 @@ import json
 import os
 import plistlib
 import re
+import stat
 import subprocess
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path, PureWindowsPath
+from typing import Iterable
 
 from scripts.releases import lanes as lane_set
 from scripts.releases.stable import read_admitted_candidate, accepted_smoke_results, validate_candidates
@@ -61,6 +63,30 @@ def desktop_application(manifest: ET.Element, channel_request: dict | None) -> E
     return application
 
 
+def require_owner_write(archive: zipfile.ZipFile) -> None:
+    """Squirrel.Mac's ShipIt clears quarantine on every file and directory of the
+    update before swapping it in, and aborts the whole install when one is
+    read-only (#138659). Symlinks and entries without a Unix mode are skipped."""
+    locked = [info.filename for info in archive.infolist()
+              if (mode := info.external_attr >> 16) and not stat.S_ISLNK(mode) and not mode & stat.S_IWUSR]
+    if locked:
+        raise ValueError(f"{len(locked)} update ZIP entries lack owner write; ShipIt cannot install it ({locked[:3]})")
+
+
+SQUIRREL_ZIP_LIMIT = 1 << 30
+
+
+def require_squirrel_downloadable(package: Path) -> None:
+    """Squirrel.Mac before Electron 44.7 (v0.22.0 ships 40) reads the whole update ZIP into one buffer;
+    from 1 GiB its growth asks Electron's allocator for 2 GiB, which refuses, and the app dies
+    mid-download (electron/electron#55089)."""
+    size = package.stat().st_size
+    if size >= SQUIRREL_ZIP_LIMIT:
+        raise ValueError(f"update ZIP is {size:,} bytes; Squirrel.Mac before Electron 44.7 crashes "
+                         f"downloading {SQUIRREL_ZIP_LIMIT:,} bytes (1 GiB) or more")
+    print(f"macOS update ZIP: {size:,} bytes, {(SQUIRREL_ZIP_LIMIT - size) / 1e6:.0f} MB under the 1 GiB limit")
+
+
 def record(platform: str, arch: str, root: Path, tag: str, commit: str, out: Path,
            *, channel_request: dict | None = None) -> None:
     """Read identities from the built packages, never from the workflow matrix."""
@@ -102,6 +128,7 @@ def record(platform: str, arch: str, root: Path, tag: str, commit: str, out: Pat
         package = single(root.glob(f"*-mac-{arch}.zip"))
         if not package.name.endswith(f"-{version}-mac-{arch}.zip"):
             raise ValueError("macOS artifact filename differs from requested version")
+        require_squirrel_downloadable(package)
         app = single(root.glob("mac*/*.app"))
         subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
         signature = subprocess.run(["codesign", "-dv", "--verbose=4", str(app)], check=True, capture_output=True, text=True, encoding="utf-8")
@@ -109,6 +136,7 @@ def record(platform: str, arch: str, root: Path, tag: str, commit: str, out: Pat
         if not team:
             raise ValueError("Signed app has no Developer ID team")
         with zipfile.ZipFile(package) as archive:
+            require_owner_write(archive)
             info = plistlib.loads(archive.read(single(n for n in archive.namelist() if re.fullmatch(r"[^/]+\.app/Contents/Info.plist", n))))
             stamp = json.loads(archive.read(single(n for n in archive.namelist() if re.fullmatch(r"[^/]+\.app/Contents/Resources/install-stamp.json", n))))
         stamp_matches(stamp, tag, commit, channel_request=channel_request)
@@ -160,30 +188,27 @@ def validate_windows_bundle(bundle: Path, windows: list[dict]) -> None:
         raise ValueError("Universal bundle must cover both architectures")
 
 
-ALL_HANDOFFS = ("win32-x64", "win32-arm64", "darwin-x64", "darwin-arm64", "termux", "windows-universal")
-WINDOWS_HANDOFFS = frozenset({"win32-x64", "win32-arm64", "windows-universal"})
+ALL_HANDOFFS = ("win32-x64", "win32-arm64", "darwin-arm64", "termux", "windows-universal")
 
 
 def assemble(root: Path, tag: str, commit: str, public_base: str, out: Path,
              *, smoke_results: dict, release_epoch: int, archive: str,
-             handoffs: tuple[str, ...] = ALL_HANDOFFS) -> dict:
+             lanes: Iterable[str]) -> dict:
     """Bind the native metadata to files already staged by their build jobs.
 
     `tag` stays the plain payload identity; `archive` is the attempt ref the
-    manifest and every artifact URL are keyed under. `handoffs` names the
-    groups this release built; a group left out must have no target in the
-    manifest. The three Windows groups build together or not at all: the
-    universal and Store bundles are assembled from both architectures."""
+    manifest and every artifact URL are keyed under. `lanes` are the claim's:
+    a handoff group a lane did not build must have no target in the manifest.
+    The Windows groups build together, so the universal bundle (`windows`) and
+    the Store bundle (`windows-store`) are each present exactly when their lane is."""
     from scripts.releases.handoff import receipt_name, validate_receipt
     from scripts.releases.r2 import put, staging_key_for
 
-    expected = tuple(handoffs)
-    windows = WINDOWS_HANDOFFS & set(expected)
-    if (not expected or len(set(expected)) != len(expected) or not set(expected) <= set(ALL_HANDOFFS)
-            or windows not in (set(), WINDOWS_HANDOFFS)):
-        raise ValueError(f"Invalid candidate handoff set: {', '.join(expected)}")
-    absent = frozenset(t for t in lane_set.TARGET_LANE if lane_set.TARGET_LANE[t] not in
-                       {lane_set.HANDOFF_LANE[name] for name in expected})
+    lanes = frozenset(lanes)
+    expected = lane_set.handoffs(lanes, ALL_HANDOFFS)
+    if not expected:
+        raise ValueError("Invalid candidate handoff set: the lanes built no package")
+    absent = frozenset(lane_set.TARGET_LANE) - lane_set.targets(lanes)
     smoke_results = accepted_smoke_results(smoke_results, absent=absent)
     by_name = {}
     for name in expected:
@@ -198,19 +223,23 @@ def assemble(root: Path, tag: str, commit: str, public_base: str, out: Path,
             if prior is not None and prior != row:
                 raise ValueError("Candidate handoffs disagree on file receipts")
             by_name[row["path"]] = row
+    # Package bytes stay bound by their receipt digests; publish() downloads and
+    # checks them, and the universal bundle's identity, before anything goes live.
     rows = []
     for name, receipt in sorted(by_name.items()):
-        if name.startswith("metadata-") or name.endswith(".msixbundle"):
+        if name.startswith("metadata-"):
             file = root / name
             if not file.is_file() or sha256_file(file) != receipt["sha256"]:
                 raise ValueError(f"Candidate local digest mismatch: {name}")
-            if name.startswith("metadata-"):
-                rows.append(json.loads(file.read_text(encoding="utf-8-sig")))
+            rows.append(json.loads(file.read_text(encoding="utf-8-sig")))
     universal_name = None
-    if windows:
+    if "windows" in lanes:
         universal_name = single(name for name in by_name if name.endswith(".msixbundle") and not name.startswith("Store-"))
-        single(name for name in by_name if name.endswith(".msixbundle") and name.startswith("Store-"))
-        validate_windows_bundle(root / universal_name, [r for r in rows if r["platform"] == "windows"])
+    elif any(name.endswith(".msixbundle") and not name.startswith("Store-") for name in by_name):
+        raise ValueError("Candidate carries a signed Windows bundle the claim did not build")
+    stores = [name for name in by_name if name.endswith(".msixbundle") and name.startswith("Store-")]
+    if len(stores) != ("windows-store" in lanes):
+        raise ValueError("Candidate Store bundle differs from the claim's windows-store lane")
     files = [{**row, "url": f"{public_base.rstrip('/')}/{staging_key_for(archive, name)}"}
              for name, row in sorted(by_name.items()) if not name.startswith("metadata-")]
     by_name = {item["path"]: item for item in files}
@@ -283,6 +312,11 @@ def publish(manifest: dict, root: Path, public_base: str) -> None:
     from scripts.releases.r2 import put
 
     materialize(manifest, root, public_base=public_base)
+    windows = [row for row in manifest["packages"] if row["platform"] == "windows"]
+    if windows:
+        paths = {item["url"]: item["path"] for item in manifest["files"]}
+        (universal,) = {paths[row["artifact"]["url"]] for row in windows}
+        validate_windows_bundle(root / universal, windows)
     for file in (root / "apt").rglob("*"):
         rel = file.relative_to(root / "apt").as_posix()
         if file.is_file() and (rel.startswith("pool/") or "/by-hash/" in rel):
@@ -360,10 +394,7 @@ def promote(manifest: dict, root: Path, public_base: str) -> None:
         raise ValueError("APT indexes staged for a release without a Termux candidate")
     # Every package and index must exist before the first channel write.
     # The merged feed points at the attempt archive; the version stays plain.
-    # macOS Intel is opt-in: without it the feed carries the arm64 leg alone.
-    arches = tuple(arch for arch in ("arm64", "x64")
-                   if any(row["platform"] == "macos" and row["arch"] == arch for row in manifest["packages"]))
-    finalize(tag=manifest["tag"], dir=root, archive=manifest["archive"], arches=arches, verify_bytes=False)
+    finalize(tag=manifest["tag"], dir=root, archive=manifest["archive"], verify_bytes=False)
     def publish_pointer(key, file):
         put(tag=manifest["tag"], key=key, file=file, key_is_full=True)
         digest = hashlib.sha256()
@@ -380,7 +411,7 @@ def promote(manifest: dict, root: Path, public_base: str) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["record", "assemble", "publish", "promote", "materialize", "appinstaller", "publish-appinstaller"])
+    parser.add_argument("command", choices=["record", "publish", "promote", "materialize", "appinstaller", "publish-appinstaller"])
     parser.add_argument("--platform", choices=["windows", "macos", "termux"])
     parser.add_argument("--arch")
     parser.add_argument("--channel-request", type=Path)
@@ -393,7 +424,6 @@ def main(argv: list[str] | None = None) -> None:
     # A stable run dispatches from the default branch, so GITHUB_SHA is not the admitted claim commit.
     parser.add_argument("--commit", default=os.environ.get("RELEASE_COMMIT") or os.environ.get("GITHUB_SHA"))
     parser.add_argument("--public-base", default=os.environ.get("CLOUDFLARE_R2_PUBLIC_URL"))
-    parser.add_argument("--release-epoch", type=int, default=os.environ.get("HERMES_RELEASE_EPOCH"))
     parser.add_argument("--store-only", action="store_true")
     for name in ("identity", "publisher", "version", "self-uri", "artifact-uri"):
         parser.add_argument(f"--{name}")
@@ -417,17 +447,6 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "record":
         request = json.loads(args.channel_request.read_text(encoding="utf-8-sig")) if args.channel_request else None
         record(args.platform, args.arch, args.root, args.tag, args.commit, args.out, channel_request=request)
-    elif args.command == "assemble":
-        if args.release_epoch is None:
-            parser.error("assemble requires the admitted --release-epoch")
-        if not args.archive:
-            parser.error("assemble requires the admitted --archive ref")
-        assemble(args.root, args.tag, args.commit, args.public_base, args.out,
-                 smoke_results=json.loads(os.environ.get("RELEASE_NEEDS", "{}")),
-                 release_epoch=args.release_epoch, archive=args.archive)
-        if os.environ.get("GITHUB_OUTPUT"):
-            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as file:
-                file.write(f"manifest-url={args.public_base.rstrip('/')}/releases/tag/{args.archive}/release-candidates.json\nmanifest-sha256={sha256_file(args.out)}\n")
     else:
         if not args.archive:
             parser.error(f"{args.command} requires the admitted --archive ref")
