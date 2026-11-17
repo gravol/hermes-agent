@@ -1254,7 +1254,12 @@ def _(rid, params: dict) -> dict:
 # ─── Insights / rollback / browser / config ──────────────────────────────────
 @_scoped_rpc("insights.get", 5017)
 def _(rid, params: dict) -> dict:
-    days = params.get("days", 30)
+    raw_days = params.get("days", 30)
+    try:
+        requested = int(raw_days)
+    except (TypeError, ValueError):
+        requested = 30
+    days = max(1, min(requested, 365))  # same clamp as /api/analytics/usage (#74778)
     # ``profile`` selects that profile's store; the launch handle is never the fallback for a
     # scoped call (a foreign first touch used to pin the process-wide handle, #102526).
     with _profile_db(params) as db:
@@ -1262,7 +1267,16 @@ def _(rid, params: dict) -> dict:
             return _db_unavailable_error(rid, code=5017)
         cutoff = time.time() - days * 86400
         rows = [s for s in db.list_sessions_rich(limit=500, compact_rows=True) if (s.get("started_at") or 0) >= cutoff]
-    return _ok(rid, {"days": days, "sessions": len(rows), "messages": sum(s.get("message_count", 0) for s in rows)})
+        legacy = {"days": days, "sessions": len(rows), "messages": sum(s.get("message_count", 0) for s in rows)}
+        # The token/cost rollup (v: main-agent AND auxiliary calls, cached prompt volume, cost).
+        # Sourced from session_model_usage via the insights engine so one number set agrees with
+        # its own breakdowns. Older stores may predate the task column — degrade, never fail.
+        try:
+            from agent.insights import InsightsEngine
+            usage = InsightsEngine(db).get_usage_summary(days=days)
+        except Exception as exc:  # missing table/column on a pre-v21 store, or a corrupt row
+            return _ok(rid, {**legacy, "usage_unavailable": f"{type(exc).__name__}: {exc}"})
+    return _ok(rid, {**legacy, "usage": usage})
 
 
 @_rpc("rollback.list", live_session=True, fail_code=5020)
