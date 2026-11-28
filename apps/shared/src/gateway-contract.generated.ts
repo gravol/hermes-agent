@@ -3099,6 +3099,15 @@ export interface VoiceRecordResult {
   reason?: string | null
 }
 export type VoiceRecordStatus = 'recording' | 'stopped' | 'busy'
+export interface VoiceTranscribeParams {
+  audio_base64: string
+  format?: string | null
+}
+export interface VoiceTranscribeResult {
+  transcript: string
+  filtered?: boolean
+  no_speech?: boolean
+}
 export interface VoiceTtsParams {
   text: string
   profile?: string | null
@@ -6863,6 +6872,8 @@ export interface RpcMethods {
   'voice.record': { params: VoiceRecordParams; result: VoiceRecordResult }
   /** /voice parity: report, flip voice mode on/off, or toggle speech output. */
   'voice.toggle': { params: VoiceToggleParams; result: VoiceToggleResult }
+  /** Stateless mobile dictation: base64 audio in, STT transcript out; no host mic involved. */
+  'voice.transcribe': { params: VoiceTranscribeParams; result: VoiceTranscribeResult }
   /** Speak text through the backend TTS engine (barge-in aware). */
   'voice.tts': { params: VoiceTtsParams; result: VoiceTtsResult }
   /** Push client-captured PCM into the armed detector (mic-less remote backends). */
@@ -7135,6 +7146,7 @@ export const RPC_METHODS = [
   'verification.status',
   'voice.record',
   'voice.toggle',
+  'voice.transcribe',
   'voice.tts',
   'wake.feed',
   'wake.pause',

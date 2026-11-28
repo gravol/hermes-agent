@@ -888,6 +888,51 @@ def _(rid, params: dict) -> dict:
         return _err(rid, 5025, str(e))
 
 
+@method("voice.transcribe")
+def _(rid, params: dict) -> dict:
+    """Mobile dictation: client-recorded audio (base64) -> STT transcript via the configured
+    STT backend. Stateless and host-mic-free (voice.record owns the host push-to-talk path);
+    used by the mobile clone's composer mic on devices with no local ASR service."""
+    import base64
+    import os
+    import tempfile
+
+    b64 = params.get("audio_base64") or ""
+    fmt = str(params.get("format") or "wav").lower().lstrip(".")
+    if fmt not in {"wav", "m4a", "mp3", "ogg", "flac", "webm", "aac"}:
+        return _err(rid, 4020, f"unsupported audio format: {fmt}")
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return _err(rid, 4020, "audio_base64 is not valid base64")
+    if not raw:
+        return _err(rid, 4020, "empty audio")
+    if len(raw) > 12 * 1024 * 1024:
+        return _err(rid, 4020, "audio too large (12 MB cap)")
+    path = None
+    try:
+        from tools.voice_mode import transcribe_recording
+        fd, path = tempfile.mkstemp(suffix=f".{fmt}")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+        result = transcribe_recording(path)
+        if result.get("success"):
+            return _ok(rid, {
+                "transcript": result.get("transcript", ""),
+                "filtered": bool(result.get("filtered")),
+                "no_speech": bool(result.get("no_speech")),
+            })
+        return _err(rid, 5026, str(result.get("error", "transcription failed")))
+    except ImportError:
+        return _err(rid, 5025, "voice module not available — install audio dependencies")
+    except Exception as e:
+        return _err(rid, 5026, str(e))
+    finally:
+        if path:
+            with contextlib.suppress(Exception):
+                os.unlink(path)
+
+
 @method("voice.tts")
 @_profile_scoped
 def _(rid, params: dict) -> dict:

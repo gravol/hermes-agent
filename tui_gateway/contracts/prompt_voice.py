@@ -405,6 +405,21 @@ method("voice.record", params=VoiceRecordParams, result=VoiceRecordResult,
        doc="VAD-bounded push-to-talk; the transcript arrives as a voice.transcript event.")
 
 
+class VoiceTranscribeParams(Params):
+    audio_base64: str
+    format: str | None = None  # wav|m4a|mp3|ogg|flac|webm|aac; default wav
+
+
+class VoiceTranscribeResult(Result):
+    transcript: str
+    filtered: bool = False   # whisper hallucination filtered -> empty transcript
+    no_speech: bool = False  # heard no words -> empty transcript, not a failure
+
+
+method("voice.transcribe", params=VoiceTranscribeParams, result=VoiceTranscribeResult,
+       doc="Stateless mobile dictation: base64 audio in, STT transcript out; no host mic involved.")
+
+
 class VoiceTtsParams(Params):
     text: str
     profile: str | None = None
