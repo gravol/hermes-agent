@@ -78,6 +78,7 @@ import {
   shouldFollowPtyOutput,
 } from "@/lib/pty-scroll";
 import { installTerminalTouchScroll } from "@/lib/terminal-touch-scroll";
+import { createDedupedOpener, installTerminalLinkTap } from "@/lib/terminal-link-tap";
 import { uploadChatImage } from "@/lib/chatImagePaste";
 import { attachChatImageDropListeners } from "@/lib/chat-image-drop";
 import { maybeReloadForLoopbackWsAuthFailure } from "@/lib/dashboard-auth-reload";
@@ -786,7 +787,15 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     term.loadAddon(unicode11);
     term.unicode.activeVersion = "11";
 
-    term.loadAddon(new WebLinksAddon());
+    // Link opening has two paths: the xterm WebLinksAddon (desktop hover +
+    // click) and our tap detector below (touch, which never delivers the
+    // mousemove the addon needs to arm activation). Both route through one
+    // deduped opener so a mobile browser that also synthesizes the mouse
+    // sequence can't open the same URL twice.
+    const openChatLink = createDedupedOpener();
+    term.loadAddon(new WebLinksAddon((_event, uri) => openChatLink(uri)));
+
+    const cleanupLinkTap = installTerminalLinkTap(host, term, { open: openChatLink });
 
     let mobileInputCleanup: (() => void) | null = null;
     // xterm occasionally drops committed dead-key/IME text instead of emitting
@@ -1556,6 +1565,7 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       mobileInputCleanup?.();
       compositionForwarder.dispose();
       cleanupTouchScroll();
+      cleanupLinkTap();
       handleBrowserDropCleanup();
       if (metricsDebounce) clearTimeout(metricsDebounce);
       window.removeEventListener("resize", scheduleSyncTerminalMetrics);
