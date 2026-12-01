@@ -2309,6 +2309,26 @@ def _(rid, params: dict) -> dict:
     return _ok(rid, event_replay.replay_stats())
 
 
+@method("session.presence")
+def _(rid, params: dict) -> dict:
+    """'A client is looking at this chat right now' — see tui_gateway/session_presence.py.
+
+    The app pings this every ~15s while a chat is on screen; the row expires 45s
+    after the last ping, so no close-frame or cleanup is required. Unknown
+    session ids are accepted (a presence row is inert and self-expiring).
+    """
+    from tui_gateway.session_presence import presence_db_path, touch_presence
+    sid = str(params.get("session_id") or "")
+    if not sid or len(sid) > 256:
+        return _err(rid, -32602, "session.presence: session_id required")
+    try:
+        from hermes_cli.sessions_cmd import get_hermes_home
+        expires = touch_presence(presence_db_path(get_hermes_home()), sid)
+    except Exception as e:  # disk/lock trouble: the client's next ping retries
+        return _err(rid, 5031, f"session.presence failed: {e}")
+    return _ok(rid, {"expires_at": expires})
+
+
 def register(server) -> None:
     """Publish this module's helpers onto ``server`` (rebound to its globals) and install handlers."""
     bind_module(globals(), server, skip=("_",))
