@@ -483,6 +483,20 @@ method("session.save", params=SessionSaveParams, result=SessionSaveResult,
        doc="Export the transcript to ~/.hermes/sessions/saved (classic /save).")
 
 
+class SessionPresenceParams(SessionParams):
+    pass
+
+
+class SessionPresenceResult(Result):
+    expires_at: float
+
+
+method("session.presence", params=SessionPresenceParams, result=SessionPresenceResult,
+       doc="'A client is looking at this chat right now' — refreshes a self-expiring "
+           "presence row (tui_gateway/session_presence.py) so watchers skip pushes for "
+           "the session the user is viewing. Pinged every ~15s while the chat is on screen.")
+
+
 class SessionStatusParams(SessionParams):
     pass
 
