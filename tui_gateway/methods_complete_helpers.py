@@ -128,25 +128,11 @@ def _abs_completion_prefix_exists(path_part: str) -> bool:
         return False
 
 
-def _model_picker_context(agent, session: dict | None = None):
-    """Layer live session state onto config without losing custom identity.
-
-    A compute-host session has NO server-side agent (it lives in the child), so `agent`
-    is None there and a bare config fallback made the picker header show the DEFAULT
-    model for a session pinned to something else (Hermex QA 2026-12-02: chip said
-    deepseek-flash, sheet header said unsloth — "model picker doesn't work"). The child
-    publishes its live model/provider into ``_metadata_mirror`` after every turn; read
-    it when there is no local agent to read.
-    """
+def _model_picker_context(agent):
+    """Layer live session state onto config without losing custom identity."""
     from hermes_cli.inventory import load_picker_context
     ctx = load_picker_context()
     provider, base_url, model = (getattr(agent, k, "") if agent else "" for k in ("provider", "base_url", "model"))
-    if agent is None and session:
-        from .compute_host_bridge import _metadata_mirror
-        mirror = _metadata_mirror(session)
-        provider = mirror.get("provider") or provider
-        base_url = mirror.get("base_url") or base_url
-        model = mirror.get("model") or model
     if str(provider or "").strip().lower() == "custom":
         try:
             from hermes_cli.runtime_provider import canonical_custom_identity
