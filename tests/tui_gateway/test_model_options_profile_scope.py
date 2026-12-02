@@ -13,7 +13,7 @@ def test_model_options_binds_requested_profile_home(monkeypatch, tmp_path):
         "_profile_home",
         lambda name: profile_home if name == "fred-work" else None,
     )
-    monkeypatch.setattr(server, "_model_picker_context", lambda agent: object())
+    monkeypatch.setattr(server, "_model_picker_context", lambda agent, session=None: object())
 
     def build_payload(ctx, **kwargs):
         from hermes_constants import get_hermes_home
